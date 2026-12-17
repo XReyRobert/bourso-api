@@ -4,3 +4,12 @@
 # Added by cargo
 
 /target
+
+# Local banking data and authentication material
+.env
+.bourso/
+settings.json
+*.ofx
+*.qif
+*.csv
+history*.json

@@ -214,3 +214,11 @@ This app runs locally. All outbound/inbound data is sent/received to/from Bourso
 ## Disclaimer
 
 This script is provided as is, without any warranty. I am not responsible for any loss of funds. Use at your own risk. I am not affiliated with BoursoBank or any other project mentioned in this repository. This is not financial advice.
+
+## Read-only multi-account export
+
+See [Banking history](HISTORY.md) for a single-session JSON export with optional OFX verification.
+
+## Optional SimpleFIN bridge
+
+See [bridge setup and offline pilot](bridge/README.md) for a read-only SimpleFIN v2 endpoint backed by an encrypted snapshot.

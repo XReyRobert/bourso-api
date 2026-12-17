@@ -12,6 +12,7 @@ use clap::ArgMatches;
 use futures_util::{pin_mut, StreamExt};
 use tracing::{debug, info, warn};
 
+pub mod history;
 pub mod qrcode;
 pub mod settings;
 pub mod validate;
@@ -31,7 +32,6 @@ pub async fn parse_matches(matches: ArgMatches) -> Result<()> {
         env!("CARGO_PKG_VERSION"),
         env!("CARGO_PKG_REPOSITORY")
     );
-    println!("");
 
     match matches.subcommand() {
         // These matches do not require authentication
@@ -117,6 +117,7 @@ pub async fn parse_matches(matches: ArgMatches) -> Result<()> {
         }
         // These matches require authentication
         Some(("accounts", _))
+        | Some(("history", _))
         | Some(("export", _))
         | Some(("balance", _))
         | Some(("trade", _))
@@ -124,6 +125,13 @@ pub async fn parse_matches(matches: ArgMatches) -> Result<()> {
         _ => unreachable!(),
     }
 
+    let history_mode = matches.subcommand_name() == Some("history");
+    if let Some(args) = matches.subcommand_matches("history") {
+        history::windows(args)?;
+    }
+    if history_mode && settings.customer_id.is_none() {
+        anyhow::bail!("Missing customer ID");
+    }
     if settings.customer_id.is_none() {
         warn!("Please configure your customer id with `bourso config --username <customer_id>`");
         return Ok(());
@@ -135,16 +143,20 @@ pub async fn parse_matches(matches: ArgMatches) -> Result<()> {
         customer_id
     );
     info!("If you want to change it, run `bourso config --username <customer_id>`");
-    println!("");
+
     info!("We'll need your password to log you in. It will not be stored anywhere and will be asked everytime you run a command. The password will be hidden while typing.");
 
     // Get password from stdin
-    let password = match settings.password {
-        Some(password) => password,
-        None => rpassword::prompt_password("Enter your password: ")
-            .context("Failed to read password")?
-            .trim()
-            .to_string(),
+    let password = if history_mode {
+        history::password()?
+    } else {
+        match settings.password {
+            Some(password) => password,
+            None => rpassword::prompt_password("Enter your password: ")
+                .context("Failed to read password")?
+                .trim()
+                .to_string(),
+        }
     };
 
     let mut web_client: BoursoWebClient = get_client();
@@ -155,6 +167,9 @@ pub async fn parse_matches(matches: ArgMatches) -> Result<()> {
         }
         Err(e) => match e.downcast_ref() {
             Some(bourso_api::client::error::ClientError::MfaRequired) => {
+                if history_mode {
+                    eprintln!("Approve the sign-in request in the banking app.");
+                }
                 warn!("An MFA is required.");
 
                 let (otp_id, form_state, token, mfa_type) = match web_client.request_mfa().await {
@@ -201,11 +216,14 @@ pub async fn parse_matches(matches: ArgMatches) -> Result<()> {
                         }
                         Err(e) => match e.downcast_ref() {
                             Some(bourso_api::client::error::ClientError::QRCodeRequired(code)) => {
+                                if history_mode && !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                                    anyhow::bail!("QR confirmation requires an interactive terminal");
+                                }
                                 match qrcode::generate_qr_code(code) {
                                     Ok(qr) => {
-                                        println!();
-                                        println!("{}", qrcode::render_to_terminal(&qr));
-                                        println!();
+                                        eprintln!();
+                                        eprintln!("{}", qrcode::render_to_terminal(&qr));
+                                        eprintln!();
                                     }
                                     Err(e) => {
                                         debug!("{:#?}", e);
@@ -256,6 +274,7 @@ pub async fn parse_matches(matches: ArgMatches) -> Result<()> {
             println!("{:#?}", accounts);
         }
 
+        Some(("history", args)) => history::export(&web_client, args).await?,
         Some(("export", export_matches)) => {
             match export_matches.subcommand() {
                 Some(("transactions", tx_matches)) => {
