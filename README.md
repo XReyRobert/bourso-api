@@ -218,3 +218,7 @@ This script is provided as is, without any warranty. I am not responsible for an
 ## Read-only multi-account export
 
 See [Banking history](HISTORY.md) for a single-session JSON export with optional OFX verification.
+
+## Optional SimpleFIN bridge
+
+See [bridge setup and offline pilot](bridge/README.md) for a read-only SimpleFIN v2 endpoint backed by an encrypted snapshot.
