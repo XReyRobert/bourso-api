@@ -10,8 +10,6 @@ use clap::{
 async fn main() -> Result<()> {
     const VERSION: Option<&str> = option_env!("CARGO_PKG_VERSION");
 
-    init_logger()?;
-
     let account_arg = Arg::new("account")
         .short('a')
         .long("account")
@@ -24,6 +22,7 @@ async fn main() -> Result<()> {
         .version(VERSION.unwrap_or("0.0.1"))
         .author("@azerpas")
         .about("BoursoBank/Boursorama CLI")
+        .subcommand(bourso_cli::history::command())
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommand(
@@ -240,6 +239,9 @@ async fn main() -> Result<()> {
         )
         .get_matches();
 
+    if matches.subcommand_name() != Some("history") {
+        init_logger()?;
+    }
     bourso_cli::parse_matches(matches).await?;
 
     Ok(())

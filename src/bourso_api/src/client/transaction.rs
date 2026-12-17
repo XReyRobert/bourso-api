@@ -3,10 +3,10 @@ use crate::constants::BASE_URL;
 
 use super::BoursoWebClient;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use chrono::{Datelike, Months, NaiveDate};
 use lazy_static::lazy_static;
 use regex::Regex;
-use tracing::debug;
 
 lazy_static! {
     static ref EXPORT_TOKEN_REGEX: Regex =
@@ -40,6 +40,37 @@ impl BoursoWebClient {
         from_date: &str,
         to_date: &str,
     ) -> Result<Vec<Transaction>> {
+        let (start, end) = bounds(from_date, to_date)?;
+        let content = self.download(account_id, from_date, to_date, "CSV").await?;
+        let rows = extract_transactions(&content)?;
+        for row in &rows {
+            let date = NaiveDate::parse_from_str(&row.date_op, "%Y-%m-%d")?;
+            ensure!(
+                (start..=end).contains(&date),
+                "Movement outside requested dates"
+            );
+        }
+        Ok(rows)
+    }
+
+    pub async fn verify_ofx(
+        &self,
+        id: &str,
+        from: &str,
+        to: &str,
+        transactions: &[Transaction],
+    ) -> Result<()> {
+        let text = self.download(id, from, to, "OFX").await?;
+        verify_amounts(&text, transactions)
+    }
+
+    async fn download(
+        &self,
+        account_id: &str,
+        from_date: &str,
+        to_date: &str,
+        format: &str,
+    ) -> Result<String> {
         let token = self.get_export_token().await?;
 
         let form: Vec<(&str, &str)> = vec![
@@ -47,7 +78,7 @@ impl BoursoWebClient {
             ("movementSearch[selectedAccounts][]", account_id),
             ("movementSearch[fromDate]", from_date),
             ("movementSearch[toDate]", to_date),
-            ("movementSearch[format]", "CSV"),
+            ("movementSearch[format]", format),
             ("movementSearch[filtredBy]", "filtredByCategory"),
             ("movementSearch[category]", ""),
             ("movementSearch[operationTypes]", ""),
@@ -65,64 +96,42 @@ impl BoursoWebClient {
             .send()
             .await?;
 
-        // Follow redirects manually (the client uses Policy::none())
-        let response = if response.status() == 302 {
+        let mut response = response;
+        for _ in 0..3 {
+            if !response.status().is_redirection() {
+                break;
+            }
+            ensure!(
+                matches!(response.status().as_u16(), 301 | 302 | 303),
+                "Unexpected export redirect"
+            );
             let location = response
                 .headers()
                 .get("location")
-                .context("Missing redirect location header")?
+                .context("Missing redirect location")?
                 .to_str()?;
-            let redirect_url = if location.starts_with("http") {
-                location.to_string()
-            } else {
-                format!("{BASE_URL}{location}")
-            };
-            debug!("Following redirect to {}", redirect_url);
-            self.client
-                .get(&redirect_url)
-                .headers(self.get_headers())
+            let url = download_url(response.url(), location)?;
+            response = self
+                .client
+                .get(url)
                 .send()
-                .await?
-        } else {
-            response
-        };
-
-        let status = response.status();
-        debug!("Export response status: {}", status);
-
-        let res = response.bytes().await?;
-        let content = String::from_utf8_lossy(&res);
-        // Strip BOM if present
-        let content = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
-
-        // A non-empty export is CSV. A genuinely EMPTY period, though, bounces
-        // (302) back to the export FORM page (/mon-budget/generate), which is
-        // HTML and still carries the `movementSearch` form — that is the "no
-        // operations" signal and is legitimate (e.g. a savings account with no
-        // recent movement). Any other HTML (a login page, an error page: no
-        // export form) means the session/flow broke — and we must NOT report
-        // zero there, as silently returning an empty list has let callers
-        // overwrite good data with nothing.
-        if content.starts_with("<!DOCTYPE") || content.starts_with("<html") {
-            let has_export_form = content.contains(r#"name="movementSearch""#)
-                || content.contains("movementSearch[_token]");
-            if has_export_form {
-                debug!(
-                    "No transactions for account {} from {} to {} \
-                     (empty export bounced back to the form page)",
-                    account_id, from_date, to_date
-                );
-                return Ok(Vec::new());
-            }
-            bail!(
-                "Movement export for account {account_id} returned an HTML page \
-                 (status {status}) with no export form — the BoursoBank session \
-                 likely expired or the export flow changed. Refusing to report \
-                 zero transactions."
-            );
+                .await
+                .map_err(|e| e.without_url())?;
         }
-
-        extract_transactions(content)
+        ensure!(
+            response.status().is_success(),
+            "Export HTTP {}",
+            response.status()
+        );
+        let bytes = response.bytes().await.map_err(|e| e.without_url())?;
+        let text = std::str::from_utf8(&bytes)?
+            .trim_start_matches('\u{feff}')
+            .trim_start();
+        ensure!(
+            !text.is_empty() && !text.to_lowercase().contains("<html"),
+            "Bank returned an empty response or HTML instead of an export"
+        );
+        Ok(text.to_owned())
     }
 
     /// Fetch the export form page and scrape its `movementSearch[_token]` CSRF
@@ -135,6 +144,7 @@ impl BoursoWebClient {
             .headers(self.get_headers())
             .send()
             .await?
+            .error_for_status()?
             .text()
             .await?;
         extract_export_token(&page)
@@ -153,58 +163,8 @@ fn extract_export_token(page: &str) -> Result<String> {
         )
 }
 
-/// Parse a French-formatted amount string to f64.
-///
-/// Handles thousands separators (spaces and non-breaking spaces) and
-/// comma decimal separators as used in BoursoBank CSV exports.
-fn parse_amount(s: &str) -> f64 {
-    let cleaned = s
-        .trim()
-        .replace('\u{a0}', "")
-        .replace(' ', "")
-        .replace(',', ".");
-    if cleaned.is_empty() {
-        return 0.0;
-    }
-    cleaned.parse::<f64>().unwrap_or(0.0)
-}
-
-/// Extract transactions from a BoursoBank CSV export string.
-///
-/// # Arguments
-///
-/// * `content` - The CSV content as a string (without BOM).
-///
-/// # Returns
-///
-/// The transactions list as a vector of `Transaction`.
-fn extract_transactions(content: &str) -> Result<Vec<Transaction>> {
-    let mut reader = csv::ReaderBuilder::new()
-        .delimiter(b';')
-        .has_headers(true)
-        .flexible(true)
-        .from_reader(content.as_bytes());
-
-    reader
-        .records()
-        .map(|result| {
-            let record = result.context("Failed to parse CSV record")?;
-            Ok(Transaction {
-                date_op: record.get(0).unwrap_or("").to_string(),
-                date_val: record.get(1).unwrap_or("").to_string(),
-                label: record.get(2).unwrap_or("").to_string(),
-                category: record.get(3).unwrap_or("").to_string(),
-                category_parent: record.get(4).unwrap_or("").to_string(),
-                supplier_found: record.get(5).unwrap_or("").to_string(),
-                amount: parse_amount(record.get(6).unwrap_or("")),
-                comment: record.get(7).unwrap_or("").to_string(),
-                account_num: record.get(8).unwrap_or("").to_string(),
-                account_label: record.get(9).unwrap_or("").to_string(),
-                account_balance: parse_amount(record.get(10).unwrap_or("")),
-            })
-        })
-        .collect()
-}
+mod records;
+use records::*;
 
 #[cfg(test)]
 mod tests {
@@ -217,10 +177,7 @@ mod tests {
             <input id="movementSearch__token" type="hidden" name="movementSearch[_token]" value="test-csrf-token-not-a-real-value.1234abcd.5678efgh" >
             </form>"#;
         let token = extract_export_token(page).unwrap();
-        assert_eq!(
-            token,
-            "test-csrf-token-not-a-real-value.1234abcd.5678efgh"
-        );
+        assert_eq!(token, "test-csrf-token-not-a-real-value.1234abcd.5678efgh");
     }
 
     #[test]
@@ -230,12 +187,12 @@ mod tests {
 
     #[test]
     fn test_parse_amount() {
-        assert_eq!(parse_amount("-568,13"), -568.13);
-        assert_eq!(parse_amount("1 718,70"), 1718.70);
-        assert_eq!(parse_amount("-8,99"), -8.99);
-        assert_eq!(parse_amount("37.29"), 37.29);
-        assert_eq!(parse_amount(""), 0.0);
-        assert_eq!(parse_amount("  "), 0.0);
+        assert_eq!(parse_amount("-568,13").unwrap(), -568.13);
+        assert_eq!(parse_amount("1 718,70").unwrap(), 1718.70);
+        assert_eq!(parse_amount("-8,99").unwrap(), -8.99);
+        assert_eq!(parse_amount("37.29").unwrap(), 37.29);
+        assert!(parse_amount("").is_err());
+        assert!(parse_amount("  ").is_err());
     }
 
     #[test]
@@ -248,7 +205,10 @@ mod tests {
         assert_eq!(transactions[0].account_balance, 37.29);
         assert_eq!(transactions[0].category, "Virements émis");
         assert_eq!(transactions[1].date_op, "2026-02-06");
-        assert_eq!(transactions[1].label, "CARTE 05/02/26 AMZN Mktp FR*308J CB*7686");
+        assert_eq!(
+            transactions[1].label,
+            "CARTE 05/02/26 AMZN Mktp FR*308J CB*7686"
+        );
         assert_eq!(transactions[1].amount, -8.99);
         assert_eq!(transactions[2].label, "VIR SEPA FRANCE TRAVAIL");
         assert_eq!(transactions[2].amount, 1718.70);
@@ -269,4 +229,28 @@ mod tests {
 2026-02-06;2026-02-06;"CARTE 05/02/26 AMZN Mktp FR*308J CB*7686";"Livres, CD/DVD, bijoux, jouets…";"Vie quotidienne";amazon;-8,99;;00040613484;BoursoBank;605.42
 2026-02-03;2026-02-03;"VIR SEPA FRANCE TRAVAIL";"Virements reçus";"Virements reçus";"virement france travail";1 718,70;;00040613484;BoursoBank;629.41
 "#;
+}
+
+/// Inclusive calendar partitions with no overlap, formatted for the bank.
+pub fn periods(from: &str, to: &str, monthly: bool) -> Result<Vec<(String, String)>> {
+    let (mut a, b) = bounds(from, to)?;
+    let mut ranges = Vec::new();
+    let fmt = |d: NaiveDate| d.format("%d/%m/%Y").to_string();
+    loop {
+        let end = if monthly {
+            let next = a
+                .with_day(1)
+                .unwrap()
+                .checked_add_months(Months::new(1))
+                .context("Date overflow")?;
+            b.min(next.pred_opt().unwrap())
+        } else {
+            b
+        };
+        ranges.push((fmt(a), fmt(end)));
+        if end == b {
+            return Ok(ranges);
+        }
+        a = end.succ_opt().context("Date overflow")?;
+    }
 }
